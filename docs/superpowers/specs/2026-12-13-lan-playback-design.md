@@ -56,7 +56,8 @@ Tauri AppState ──> LanServer (axum, 0.0.0.0:port)
       "fileSize": 123,
       "isFavorite": false,
       "tagIds": ["uuid"],
-      "playCount": 3
+      "playCount": 3,
+      "createdAt": 1765000000
     }
   ],
   "tags": [{ "id": "uuid", "name": "标签", "createdAt": 0 }]

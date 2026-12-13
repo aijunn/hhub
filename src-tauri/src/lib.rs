@@ -1,7 +1,7 @@
 mod lan_server;
 mod media_library;
 
-use lan_server::{LanServer, LanStatus};
+use lan_server::{validate_lan_port, LanServer, LanStatus};
 use media_library::{
     AppSettings, DailyPlayStat, ImportResult, MediaLibrary, PlaybackInfo, TagItem,
     UpdateAppSettingsPayload, UpdateVideoPayload, VideoFilter, VideoListItem,
@@ -161,6 +161,7 @@ fn get_lan_status(state: State<'_, AppState>) -> Result<LanStatus, String> {
 
 #[tauri::command]
 async fn start_lan_server(port: u16, state: State<'_, AppState>) -> Result<LanStatus, String> {
+    validate_lan_port(port)?;
     state.library.set_lan_port(port)?;
     state.lan.start(port).await
 }

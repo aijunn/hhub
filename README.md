@@ -29,6 +29,7 @@ HHub is a local-first video manager focused on a clean desktop workflow: import 
 - Organize videos with favorites, rename, delete, export, and tag management.
 - Filter the library by favorites, tags, and search keywords.
 - Play videos inside the app with seek, volume, rate control, theater mode, and fullscreen.
+- Stream the whole library to phones, tablets, or other computers on the same LAN through a built-in browser player.
 - Use delayed delete with undo to reduce accidental removals.
 - Protect the app with an optional password lock.
 - Pause or lock automatically when the window loses focus.
@@ -40,3 +41,14 @@ HHub is a local-first video manager focused on a clean desktop workflow: import 
 pnpm install
 pnpm tauri build
 ```
+
+## LAN playback
+
+Open **设置 → 局域网播放** (or the sidebar shortcut) and turn it on. The app serves a
+read-only browser page on `http://<your-lan-ip>:7788` where every video can be browsed,
+filtered, and streamed with range requests. The port can be changed while the service is
+off. The server stops when the switch is turned off or the app quits, and never starts
+automatically on launch.
+
+The page is intentionally unauthenticated: anyone who can reach the address on the same
+network can watch. Playback starts are counted in the desktop play history.

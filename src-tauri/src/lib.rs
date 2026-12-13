@@ -1,5 +1,7 @@
+mod lan_server;
 mod media_library;
 
+use lan_server::{LanServer, LanStatus};
 use media_library::{
     AppSettings, DailyPlayStat, ImportResult, MediaLibrary, PlaybackInfo, TagItem,
     UpdateAppSettingsPayload, UpdateVideoPayload, VideoFilter, VideoListItem,
@@ -14,6 +16,7 @@ use objc2_foundation::{NSString, NSURL};
 
 struct AppState {
     library: MediaLibrary,
+    lan: LanServer,
 }
 
 #[tauri::command]
@@ -151,6 +154,23 @@ fn verify_lock_password(password: String, state: State<'_, AppState>) -> Result<
     state.library.verify_lock_password(&password)
 }
 
+#[tauri::command]
+fn get_lan_status(state: State<'_, AppState>) -> Result<LanStatus, String> {
+    state.lan.status()
+}
+
+#[tauri::command]
+async fn start_lan_server(port: u16, state: State<'_, AppState>) -> Result<LanStatus, String> {
+    state.library.set_lan_port(port)?;
+    state.lan.start(port).await
+}
+
+#[tauri::command]
+fn stop_lan_server(state: State<'_, AppState>) -> Result<LanStatus, String> {
+    state.lan.stop()?;
+    state.lan.status()
+}
+
 #[cfg(target_os = "macos")]
 fn read_clipboard_video_paths_impl() -> Result<Vec<String>, String> {
     let pasteboard = NSPasteboard::generalPasteboard();
@@ -200,7 +220,8 @@ pub fn run() {
             let app_data_dir = app.path().app_data_dir().map_err(|err| err.to_string())?;
             let library = MediaLibrary::new(app_data_dir.join("library"));
             library.init()?;
-            app.manage(AppState { library });
+            let lan = LanServer::new(library.clone());
+            app.manage(AppState { library, lan });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -223,7 +244,10 @@ pub fn run() {
             set_lock_password,
             change_lock_password,
             disable_lock_password,
-            verify_lock_password
+            verify_lock_password,
+            get_lan_status,
+            start_lan_server,
+            stop_lan_server
         ])
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())

@@ -3,6 +3,7 @@ import type {
   AppSettings,
   DailyPlayStat,
   ImportResult,
+  LanServerStatus,
   PlaybackInfo,
   TagItem,
   UpdateAppSettingsPayload,
@@ -91,4 +92,16 @@ export function disableLockPassword(password: string) {
 
 export function verifyLockPassword(password: string) {
   return invoke<void>("verify_lock_password", { password });
+}
+
+export function getLanStatus() {
+  return invoke<LanServerStatus>("get_lan_status");
+}
+
+export function startLanServer(port: number) {
+  return invoke<LanServerStatus>("start_lan_server", { port });
+}
+
+export function stopLanServer() {
+  return invoke<LanServerStatus>("stop_lan_server");
 }

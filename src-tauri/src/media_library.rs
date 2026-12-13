@@ -9,7 +9,7 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -93,7 +93,7 @@ pub struct UpdateAppSettingsPayload {
     pub lock_on_blur: Option<bool>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct MediaLibrary {
     root_dir: PathBuf,
 }
@@ -165,29 +165,42 @@ impl MediaLibrary {
                     lock_enabled INTEGER NOT NULL DEFAULT 0,
                     password_hash TEXT,
                     password_salt TEXT,
+                    lan_port INTEGER NOT NULL DEFAULT 7788,
                     updated_at INTEGER NOT NULL
                 );
                 ",
             )
             .map_err(|err| err.to_string())?;
 
-        let mut table_info = connection
-            .prepare("PRAGMA table_info(app_settings)")
-            .map_err(|err| err.to_string())?;
-        let columns = table_info
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|err| err.to_string())?;
-        let mut has_lock_on_blur = false;
-        for column in columns {
-            if column.map_err(|err| err.to_string())? == "lock_on_blur" {
-                has_lock_on_blur = true;
-                break;
+        let existing_columns = {
+            let mut table_info = connection
+                .prepare("PRAGMA table_info(app_settings)")
+                .map_err(|err| err.to_string())?;
+            let columns = table_info
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|err| err.to_string())?;
+            let mut names = Vec::new();
+            for column in columns {
+                names.push(column.map_err(|err| err.to_string())?);
             }
-        }
-        if !has_lock_on_blur {
+            names
+        };
+
+        if !existing_columns
+            .iter()
+            .any(|column| column == "lock_on_blur")
+        {
             connection
                 .execute(
                     "ALTER TABLE app_settings ADD COLUMN lock_on_blur INTEGER NOT NULL DEFAULT 0",
+                    [],
+                )
+                .map_err(|err| err.to_string())?;
+        }
+        if !existing_columns.iter().any(|column| column == "lan_port") {
+            connection
+                .execute(
+                    "ALTER TABLE app_settings ADD COLUMN lan_port INTEGER NOT NULL DEFAULT 7788",
                     [],
                 )
                 .map_err(|err| err.to_string())?;
@@ -196,8 +209,8 @@ impl MediaLibrary {
         connection
             .execute(
                 "
-                INSERT OR IGNORE INTO app_settings (id, pause_on_blur, lock_on_blur, lock_enabled, password_hash, password_salt, updated_at)
-                VALUES (1, 0, 0, 0, NULL, NULL, 0)
+                INSERT OR IGNORE INTO app_settings (id, pause_on_blur, lock_on_blur, lock_enabled, password_hash, password_salt, lan_port, updated_at)
+                VALUES (1, 0, 0, 0, NULL, NULL, 7788, 0)
                 ",
                 [],
             )
@@ -699,6 +712,23 @@ impl MediaLibrary {
         verify_password_against_settings(&current, password)
     }
 
+    pub fn get_lan_port(&self) -> Result<u16, String> {
+        let connection = self.open_connection()?;
+        let row = self.load_settings_row(&connection)?;
+        Ok(row.lan_port)
+    }
+
+    pub fn set_lan_port(&self, port: u16) -> Result<(), String> {
+        let connection = self.open_connection()?;
+        connection
+            .execute(
+                "UPDATE app_settings SET lan_port = ?1, updated_at = ?2 WHERE id = 1",
+                params![port as i64, now_ts()],
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(())
+    }
+
     fn db_path(&self) -> PathBuf {
         self.root_dir.join("app.db")
     }
@@ -709,6 +739,9 @@ impl MediaLibrary {
 
     fn open_connection(&self) -> Result<Connection, String> {
         let connection = Connection::open(self.db_path()).map_err(|err| err.to_string())?;
+        connection
+            .busy_timeout(Duration::from_secs(3))
+            .map_err(|err| err.to_string())?;
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(|err| err.to_string())?;
@@ -808,7 +841,7 @@ impl MediaLibrary {
         connection
             .query_row(
                 "
-                SELECT pause_on_blur, lock_on_blur, lock_enabled, password_hash, password_salt, updated_at
+                SELECT pause_on_blur, lock_on_blur, lock_enabled, password_hash, password_salt, lan_port, updated_at
                 FROM app_settings
                 WHERE id = 1
                 ",
@@ -820,6 +853,7 @@ impl MediaLibrary {
                         lock_enabled: row.get::<_, i64>(2)? == 1,
                         password_hash: row.get(3)?,
                         password_salt: row.get(4)?,
+                        lan_port: row.get::<_, i64>(5)? as u16,
                     })
                 },
             )
@@ -836,6 +870,7 @@ struct StoredSettingsRow {
     lock_enabled: bool,
     password_hash: Option<String>,
     password_salt: Option<String>,
+    lan_port: u16,
 }
 
 fn map_video_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredVideoRow> {
@@ -1321,6 +1356,7 @@ mod tests {
         assert!(settings.pause_on_blur);
         assert!(settings.lock_enabled);
         assert!(!settings.lock_on_blur);
+        assert_eq!(library.get_lan_port().expect("get lan port"), 7788);
     }
 
     #[test]
@@ -1396,5 +1432,19 @@ mod tests {
 
         assert!(settings.lock_enabled);
         assert!(settings.lock_on_blur);
+    }
+
+    #[test]
+    fn lan_port_defaults_and_persists_across_reopen() {
+        let temp = TempDir::new().expect("temp dir");
+        let library = MediaLibrary::new(temp.path().join("library"));
+        library.init().expect("init library");
+
+        assert_eq!(library.get_lan_port().expect("default port"), 7788);
+        library.set_lan_port(9123).expect("save lan port");
+
+        let reopened = MediaLibrary::new(temp.path().join("library"));
+        reopened.init().expect("reopen library");
+        assert_eq!(reopened.get_lan_port().expect("persisted port"), 9123);
     }
 }

@@ -2,10 +2,14 @@
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ChevronLeft,
   ChevronRight,
+  Copy,
+  ExternalLink,
   FolderOpen,
+  LoaderCircle,
   Maximize,
   Minimize,
   Moon,
@@ -29,6 +33,8 @@ import {
   Undo2,
   Upload,
   Volume2,
+  Wifi,
+  WifiOff,
   X,
 } from "lucide-vue-next";
 import { storeToRefs } from "pinia";
@@ -47,8 +53,11 @@ import {
   disableLockPassword,
   exportVideo,
   getAppSettings,
+  getLanStatus,
   readClipboardVideoPaths,
   setLockPassword,
+  startLanServer,
+  stopLanServer,
   updateAppSettings,
   verifyLockPassword,
 } from "./lib/api";
@@ -61,7 +70,8 @@ import { resolvePostImportSelection } from "./lib/library-view-state";
 import { pickRandomVideo } from "./lib/random-video";
 import { sortVideos, type VideoSortOption } from "./lib/video-sort";
 import { getTagTheme } from "./lib/tag-theme";
-import type { AppSettings, VideoItem } from "./lib/types";
+import { formatLanUrl, normalizeLanPort } from "./lib/lan";
+import type { AppSettings, LanServerStatus, VideoItem } from "./lib/types";
 import { useLibraryStore } from "./stores/library";
 
 const windowApi = getCurrentWindow();
@@ -87,10 +97,12 @@ const MIN_PREVIEW_WIDTH = 320;
 const MAX_PREVIEW_WIDTH = 900;
 const DELETE_UNDO_MS = 5000;
 const TITLE_SAVE_DEBOUNCE_MS = 300;
+const LAN_DEFAULT_PORT = 7788;
 
 type ThemeMode = "light" | "dark";
 type ContextMenuMode = "default" | "rename";
 type ActiveView = "library" | "settings";
+type LanMessageKind = "info" | "error";
 type PlayCalendarDay = {
   key: string;
   dateKey: string;
@@ -144,6 +156,11 @@ const countedPlaybackId = ref<string | null>(null);
 const playCalendarMonth = ref(startOfMonth(new Date()));
 const unlockPassword = ref("");
 const pendingDeleteId = ref<string | null>(null);
+const lanStatus = ref<LanServerStatus | null>(null);
+const lanBusy = ref(false);
+const lanMessage = ref("");
+const lanMessageKind = ref<LanMessageKind>("info");
+const lanPortDraft = ref(String(LAN_DEFAULT_PORT));
 
 const settingsForms = reactive({
   lockToggle: false,
@@ -180,6 +197,7 @@ let removeGlobalKeydown: (() => void) | null = null;
 let removeFocusChangeListener: (() => void) | null = null;
 let resizingCleanup: (() => void) | null = null;
 let titleSaveTimeout: number | null = null;
+let lanMessageTimer: number | null = null;
 let isSyncingTitleDraft = false;
 let pendingSelectedTagUpdate = Promise.resolve();
 
@@ -188,6 +206,24 @@ const pendingDeleteBanner = computed(() =>
     ? (pendingDeletes[pendingDeleteId.value] ?? null)
     : null,
 );
+
+const lanDisplayUrl = computed(() => {
+  const status = lanStatus.value;
+  if (!status?.running) {
+    return "";
+  }
+  return status.url || formatLanUrl(status.lanIp, status.port);
+});
+
+const lanSidebarTitle = computed(() => {
+  if (lanBusy.value) {
+    return "局域网播放处理中";
+  }
+  if (lanStatus.value?.running) {
+    return `局域网播放已开启：${lanDisplayUrl.value}`;
+  }
+  return "开启局域网播放";
+});
 
 const visibleVideos = computed(() =>
   videos.value.filter((video) => !pendingDeletes[video.id]),
@@ -459,6 +495,7 @@ watch(
 
 onMounted(async () => {
   applyTheme(themeMode.value);
+  void refreshLanStatus();
   await refreshSettings();
   if (!settings.value?.lockEnabled) {
     isUnlocked.value = true;
@@ -551,6 +588,9 @@ onBeforeUnmount(() => {
   if (titleSaveTimeout !== null) {
     window.clearTimeout(titleSaveTimeout);
   }
+  if (lanMessageTimer !== null) {
+    window.clearTimeout(lanMessageTimer);
+  }
   removeDragListener?.();
   removePasteListener?.();
   removePasteShortcutListener?.();
@@ -569,6 +609,97 @@ async function bootstrapLibrary() {
 
 async function refreshSettings() {
   settings.value = await getAppSettings();
+}
+
+function showLanMessage(message: string, kind: LanMessageKind = "info") {
+  lanMessage.value = message;
+  lanMessageKind.value = kind;
+  if (lanMessageTimer !== null) {
+    window.clearTimeout(lanMessageTimer);
+  }
+  lanMessageTimer = window.setTimeout(
+    () => {
+      lanMessage.value = "";
+      lanMessageTimer = null;
+    },
+    kind === "error" ? 6000 : 2500,
+  );
+}
+
+function applyLanStatus(status: LanServerStatus) {
+  lanStatus.value = status;
+  lanPortDraft.value = String(status.port);
+}
+
+async function refreshLanStatus() {
+  try {
+    applyLanStatus(await getLanStatus());
+  } catch {
+    // 状态读取失败时保持界面可操作，具体错误在启停时展示。
+  }
+}
+
+async function toggleLanServer() {
+  if (lanBusy.value) {
+    return;
+  }
+
+  lanBusy.value = true;
+  lanMessage.value = "";
+  try {
+    if (lanStatus.value?.running) {
+      applyLanStatus(await stopLanServer());
+      showLanMessage("已关闭局域网播放");
+      return;
+    }
+
+    const validation = normalizeLanPort(lanPortDraft.value);
+    if (!validation.ok) {
+      showLanMessage(validation.error, "error");
+      return;
+    }
+
+    applyLanStatus(await startLanServer(validation.port));
+    showLanMessage("局域网播放已开启");
+  } catch (cause) {
+    showLanMessage(
+      cause instanceof Error ? cause.message : String(cause),
+      "error",
+    );
+    await refreshLanStatus();
+  } finally {
+    lanBusy.value = false;
+  }
+}
+
+async function copyLanUrl() {
+  const url = lanDisplayUrl.value;
+  if (!url) {
+    return;
+  }
+
+  try {
+    await navigator.clipboard.writeText(url);
+    showLanMessage("已复制访问地址");
+  } catch {
+    showLanMessage(url);
+  }
+}
+
+async function openLanInBrowser() {
+  const url = lanDisplayUrl.value;
+  if (!url) {
+    return;
+  }
+
+  try {
+    await openUrl(url);
+  } catch (cause) {
+    showLanMessage(
+      cause instanceof Error ? cause.message : String(cause),
+      "error",
+    );
+  }
 }
 
 async function unlockApp() {
@@ -2027,6 +2158,59 @@ function resetActivePlayer() {
                     "
                   >
                     <button
+                      :class="[
+                        sidebarCollapsed
+                          ? 'sidebar-icon-button'
+                          : 'sidebar-action-button',
+                        { 'is-lan-active': lanStatus?.running },
+                      ]"
+                      :title="lanSidebarTitle"
+                      :aria-label="lanSidebarTitle"
+                      :aria-pressed="lanStatus?.running ? 'true' : 'false'"
+                      :disabled="lanBusy"
+                      @click="toggleLanServer"
+                    >
+                      <LoaderCircle
+                        v-if="lanBusy"
+                        :size="16"
+                        class="lan-spin"
+                      />
+                      <Wifi v-else-if="lanStatus?.running" :size="16" />
+                      <WifiOff v-else :size="16" />
+                      <span v-if="!sidebarCollapsed">局域网播放</span>
+                      <span
+                        v-if="!sidebarCollapsed && lanStatus?.running"
+                        class="lan-status-dot"
+                        aria-hidden="true"
+                      />
+                    </button>
+
+                    <div
+                      v-if="!sidebarCollapsed && lanStatus?.running"
+                      class="lan-url-row"
+                    >
+                      <span class="lan-url-row__url" :title="lanDisplayUrl">
+                        {{ lanDisplayUrl }}
+                      </span>
+                      <button
+                        class="lan-url-row__copy"
+                        title="复制访问地址"
+                        aria-label="复制访问地址"
+                        @click="copyLanUrl"
+                      >
+                        <Copy :size="12" />
+                      </button>
+                    </div>
+
+                    <p
+                      v-if="!sidebarCollapsed && lanMessage"
+                      class="lan-sidebar-message"
+                      :class="{ 'is-error': lanMessageKind === 'error' }"
+                    >
+                      {{ lanMessage }}
+                    </p>
+
+                    <button
                       :class="
                         sidebarCollapsed
                           ? 'sidebar-icon-button'
@@ -2191,6 +2375,102 @@ function resetActivePlayer() {
                       {{ settingsForms.lockOnBlur ? "已开启" : "已关闭" }}
                     </button>
                   </div>
+                </section>
+
+                <section class="mac-panel p-5">
+                  <div class="flex items-start justify-between gap-4">
+                    <div>
+                      <p class="section-label">局域网</p>
+                      <h2 class="mt-2 text-lg font-semibold">局域网播放</h2>
+                      <p class="mt-2 text-sm text-[var(--text-secondary)]">
+                        开启后，同一局域网内的设备可以用浏览器打开地址，浏览并播放全部视频。关闭开关或退出应用后服务立即停止。
+                      </p>
+                    </div>
+                    <button
+                      class="mac-chip shrink-0"
+                      :class="{ 'is-selected': lanStatus?.running }"
+                      :disabled="lanBusy"
+                      @click="toggleLanServer"
+                    >
+                      {{
+                        lanBusy
+                          ? "处理中…"
+                          : lanStatus?.running
+                            ? "已开启"
+                            : "已关闭"
+                      }}
+                    </button>
+                  </div>
+
+                  <div
+                    class="mt-4 grid gap-3 md:grid-cols-[minmax(0,1fr)_150px]"
+                  >
+                    <div
+                      class="rounded-[16px] border border-[var(--hairline)] bg-[var(--surface)] px-4 py-3"
+                    >
+                      <p class="control-label">访问地址</p>
+                      <p class="mt-2 break-all text-sm font-medium">
+                        {{ lanDisplayUrl || "开启后显示局域网地址" }}
+                      </p>
+                      <div class="mt-3 flex flex-wrap gap-2">
+                        <button
+                          class="mac-secondary-button inline-flex items-center gap-2"
+                          :disabled="!lanStatus?.running"
+                          @click="copyLanUrl"
+                        >
+                          <Copy :size="14" />
+                          复制链接
+                        </button>
+                        <button
+                          class="mac-secondary-button inline-flex items-center gap-2"
+                          :disabled="!lanStatus?.running"
+                          @click="openLanInBrowser"
+                        >
+                          <ExternalLink :size="14" />
+                          在浏览器打开
+                        </button>
+                      </div>
+                    </div>
+
+                    <label
+                      class="rounded-[16px] border border-[var(--hairline)] bg-[var(--surface)] px-4 py-3"
+                    >
+                      <span class="control-label">端口</span>
+                      <input
+                        v-model="lanPortDraft"
+                        class="mac-input mt-2 w-full"
+                        inputmode="numeric"
+                        :disabled="lanStatus?.running || lanBusy"
+                      />
+                      <span
+                        class="mt-2 block text-[11px] text-[var(--text-muted)]"
+                        >关闭后可修改</span
+                      >
+                    </label>
+                  </div>
+
+                  <p
+                    v-if="
+                      lanStatus?.running && lanStatus.lanIp === '127.0.0.1'
+                    "
+                    class="mt-3 text-xs text-[var(--text-secondary)]"
+                  >
+                    未检测到局域网地址，当前仅本机可访问。
+                  </p>
+                  <p
+                    v-if="lanMessage"
+                    class="mt-3 text-xs"
+                    :class="
+                      lanMessageKind === 'error'
+                        ? 'text-[var(--danger-strong)]'
+                        : 'text-[var(--text-secondary)]'
+                    "
+                  >
+                    {{ lanMessage }}
+                  </p>
+                  <p class="mt-3 text-[11px] text-[var(--text-muted)]">
+                    提示：首次开启时如果 macOS 询问是否允许传入连接，请选择允许。能否播放取决于浏览器对视频编码的支持。
+                  </p>
                 </section>
 
                 <div v-if="settingsForms.message" class="mac-banner">

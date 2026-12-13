@@ -59,3 +59,10 @@ export type UpdateAppSettingsPayload = {
   pauseOnBlur?: boolean | null;
   lockOnBlur?: boolean | null;
 };
+
+export type LanServerStatus = {
+  running: boolean;
+  port: number;
+  lanIp: string;
+  url: string;
+};
